@@ -453,15 +453,7 @@ fn project_ranges(
             .iter()
             .map(|run| {
                 let place = |endpoint: TextSelectionEndpoint| {
-                    let is_alone = !shares_its_rows(run, runs)
-                        && endpoint
-                            .entity_id()
-                            .is_none_or(|id| Some(id) == participant);
-                    if is_alone {
-                        BesideRun::FollowsDirection
-                    } else {
-                        BesideRun::FollowsLayout
-                    }
+                    beside_run(run, runs, participant, endpoint.entity_id())
                 };
                 selection_range_for_run(
                     run,
@@ -487,6 +479,19 @@ fn shares_its_rows(run: &TextSelectionRun, runs: &[TextSelectionRun]) -> bool {
 enum BesideRun {
     FollowsDirection,
     FollowsLayout,
+}
+
+fn beside_run(
+    run: &TextSelectionRun,
+    runs: &[TextSelectionRun],
+    participant: Option<EntityId>,
+    endpoint: Option<EntityId>,
+) -> BesideRun {
+    if endpoint.is_none_or(|id| Some(id) == participant) && !shares_its_rows(run, runs) {
+        BesideRun::FollowsDirection
+    } else {
+        BesideRun::FollowsLayout
+    }
 }
 
 fn reordered_caret_index(
@@ -591,30 +596,69 @@ pub(crate) fn text_rows_extent(text_layout: &TextLayout, line_height: Pixels) ->
     (top, last_row_top + line_height)
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum MultiClick {
+    Word,
+    Line,
+    DragWord,
+}
+
+fn horizontal_distance(bounds: Bounds<Pixels>, x: Pixels) -> Pixels {
+    (bounds.left() - x).max(x - bounds.right()).max(px(0.))
+}
+
 fn points_for_multi_click(
     runs: &[TextSelectionRun],
     position: Point<Pixels>,
-    click_count: usize,
-) -> Option<(Point<Pixels>, Point<Pixels>)> {
-    let run = runs.iter().find(|run| run.bounds.contains(&position))?;
+    kind: MultiClick,
+) -> Option<(Point<Pixels>, Point<Pixels>, usize, Range<usize>)> {
+    let (index, run) = runs
+        .iter()
+        .enumerate()
+        .filter(|(_, run)| {
+            run.bounds.contains(&position)
+                || (kind == MultiClick::DragWord
+                    && run.bounds.top() <= position.y
+                    && position.y < run.bounds.bottom())
+        })
+        .min_by_key(|(_, run)| horizontal_distance(run.bounds, position.x))?;
     if run.text.len() != run.layout.len() {
         return None;
     }
-    let offset = run.layout.index_for_position(position).ok()?;
-    let range = match click_count {
-        2 => word_range_at(&run.text, offset)?,
-        3.. => line_range_at(&run.text, offset),
-        _ => return None,
+    let range = match run.layout.index_for_position(position) {
+        Ok(offset) if kind == MultiClick::Line => line_range_at(&run.text, offset),
+        Ok(offset) => word_range_at(&run.text, offset)?,
+        Err(offset) if kind == MultiClick::DragWord => {
+            // At a wrap the first character of the next row is placed at the
+            // previous row's end. Use the row boundary, not the pointer beyond it.
+            let reordered = run.layout.reordered_caret_index(position);
+            let caret = reordered.unwrap_or(offset);
+            if let Some(word) = word_range_at(&run.text, caret)
+                && word.start < caret
+            {
+                word
+            } else {
+                let edge = if reordered.is_some() {
+                    position
+                } else {
+                    run.layout.position_for_index(caret)?
+                };
+                return Some((edge, edge, index, caret..caret));
+            }
+        }
+        Err(_) => return None,
     };
     if range.is_empty() {
         return None;
     }
     if let Some([start, end]) = run.layout.reordered_selection_points(range.clone()) {
-        return Some((start, end));
+        return Some((start, end, index, range));
     }
     Some((
         run.layout.position_for_index(range.start)?,
         run.layout.position_for_index(range.end)?,
+        index,
+        range,
     ))
 }
 
@@ -1190,6 +1234,13 @@ impl TouchSelection {
     }
 }
 
+struct MultiClickSelection {
+    start: SelectionEndpoint,
+    end: SelectionEndpoint,
+    run: usize,
+    range: Range<usize>,
+}
+
 /// Window-local generic text-selection state.
 #[derive(Default)]
 struct WindowSelectionState {
@@ -1198,6 +1249,7 @@ struct WindowSelectionState {
     anchor: Option<SelectionEndpoint>,
     cursor: Option<SelectionEndpoint>,
     pending_extension_anchor: Option<SelectionEndpoint>,
+    word_drag: Option<MultiClickSelection>,
     is_selecting: bool,
     did_hit_text: bool,
     frame_generation: u64,
@@ -1450,6 +1502,7 @@ impl WindowSelectionState {
     /// Ends the current gesture and keeps its selection visible.
     pub fn end(&mut self, cx: &mut App) {
         self.pending_extension_anchor = None;
+        self.word_drag = None;
         if !self.is_selecting {
             return;
         }
@@ -1475,6 +1528,7 @@ impl WindowSelectionState {
         self.anchor = None;
         self.cursor = None;
         self.pending_extension_anchor = None;
+        self.word_drag = None;
         self.is_selecting = false;
         self.did_hit_text = false;
         if self.touch.reset() {
@@ -1601,6 +1655,7 @@ impl WindowSelectionState {
         self.anchor = None;
         self.cursor = None;
         self.pending_extension_anchor = None;
+        self.word_drag = None;
         self.is_selecting = false;
         self.did_hit_text = false;
         if self.touch.reset() {
@@ -1916,6 +1971,7 @@ impl WindowSelectionState {
         &mut self,
         position: Point<Pixels>,
         click_count: usize,
+        drag_words: bool,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -1933,13 +1989,34 @@ impl WindowSelectionState {
         else {
             return;
         };
-        let points = points_for_multi_click(&participant.read(cx).runs, position, click_count);
-        let Some((anchor, cursor)) = points else {
+        let kind = if click_count == 2 {
+            MultiClick::Word
+        } else {
+            MultiClick::Line
+        };
+        let Some(selection) = self.multi_click_selection(&participant, position, kind, cx) else {
             return;
         };
-        let Some(registration) = self.participants.get(&participant.entity_id()) else {
-            return;
-        };
+        self.anchor = Some(selection.start.clone());
+        self.cursor = Some(selection.end.clone());
+        self.did_hit_text = true;
+        self.word_drag = drag_words.then_some(selection);
+        self.is_selecting = drag_words;
+        participant.update(cx, |state, cx| state.focus(window, cx));
+        self.publish_snapshots(cx);
+        self.primary_selection_pending = !drag_words;
+    }
+
+    fn multi_click_selection(
+        &self,
+        participant: &Entity<SelectableTextState>,
+        position: Point<Pixels>,
+        kind: MultiClick,
+        cx: &App,
+    ) -> Option<MultiClickSelection> {
+        let (start, end, run, range) =
+            points_for_multi_click(&participant.read(cx).runs, position, kind)?;
+        let registration = self.participants.get(&participant.entity_id())?;
         let content_key_resolver = participant.read(cx).content_key_resolver.clone();
         let to_endpoint = |point: Point<Pixels>| {
             let content_point = point
@@ -1956,13 +2033,12 @@ impl WindowSelectionState {
                     .map(|resolver| (resolver, content_point)),
             }
         };
-        self.anchor = Some(to_endpoint(anchor));
-        self.cursor = Some(to_endpoint(cursor));
-        self.did_hit_text = true;
-        self.is_selecting = false;
-        participant.update(cx, |state, cx| state.focus(window, cx));
-        self.publish_snapshots(cx);
-        self.primary_selection_pending = true;
+        Some(MultiClickSelection {
+            start: to_endpoint(start),
+            end: to_endpoint(end),
+            run,
+            range,
+        })
     }
 
     #[cfg(test)]
@@ -2026,7 +2102,48 @@ impl WindowSelectionState {
         }
         let endpoint = self.endpoint(position, window, cx);
         self.did_hit_text |= endpoint.inside_text;
-        self.cursor = Some(endpoint);
+        if let Some(initial) = &self.word_drag
+            && let Some(participant) = self.anchor_participant()
+            && let Some(run) = participant.read(cx).runs.get(initial.run)
+        {
+            let word = endpoint
+                .participant
+                .as_ref()
+                .and_then(|participant| participant.upgrade())
+                .and_then(|participant| {
+                    self.multi_click_selection(&participant, position, MultiClick::DragWord, cx)
+                });
+            // A later word can be to the left. Compare text offsets in the
+            // original run, including the nearest caret when outside it.
+            let backwards = if let Some(word) = &word
+                && word.start.entity_id() == initial.start.entity_id()
+                && word.run == initial.run
+            {
+                word.range.end <= initial.range.start
+            } else {
+                let beside = beside_run(
+                    run,
+                    &participant.read(cx).runs,
+                    initial.start.entity_id(),
+                    endpoint.entity_id(),
+                );
+                let index = reordered_caret_index(run, (position, beside)).unwrap_or_else(|| {
+                    run.layout
+                        .index_for_position(position)
+                        .unwrap_or_else(|index| index)
+                });
+                index <= initial.range.start
+            };
+            if backwards {
+                self.anchor = Some(initial.end.clone());
+                self.cursor = Some(word.map_or(endpoint, |word| word.start));
+            } else {
+                self.anchor = Some(initial.start.clone());
+                self.cursor = Some(word.map_or(endpoint, |word| word.end));
+            }
+        } else {
+            self.cursor = Some(endpoint);
+        }
         if window.is_none() {
             self.update_participant_auto_scroll(position, cx);
         }
@@ -2054,6 +2171,15 @@ impl WindowSelectionState {
             Rc<TextSelectionRegistration>,
         )> = None;
 
+        // Adjacent cells have overlapping hitboxes. A word drag needs the
+        // cell under the pointer, or the nearest one past the row's edge.
+        let row_order = |geometry: &TextSelectionRegistration| {
+            let distance = self
+                .word_drag
+                .as_ref()
+                .map(|_| horizontal_distance(geometry.bounds, position.x));
+            (distance, geometry.document_order)
+        };
         for registration in self.participants.values() {
             if registration.registration.scope != self.active_scope
                 || registration.participant.upgrade().is_none()
@@ -2065,7 +2191,9 @@ impl WindowSelectionState {
                 || participant_geometry.bounds.contains(&position),
                 |window| participant_geometry.hitbox.is_hovered(window),
             );
-            if hovered {
+            if hovered
+                && (self.word_drag.is_none() || participant_geometry.bounds.contains(&position))
+            {
                 let area = f32::from(participant_geometry.bounds.size.width)
                     * f32::from(participant_geometry.bounds.size.height);
                 if hit.as_ref().is_none_or(|(_, best, best_area)| {
@@ -2084,7 +2212,7 @@ impl WindowSelectionState {
                 && predecessor.as_ref().is_none_or(|(_, best)| {
                     participant_geometry.bounds.top() > best.bounds.top()
                         || (participant_geometry.bounds.top() == best.bounds.top()
-                            && participant_geometry.document_order < best.document_order)
+                            && row_order(participant_geometry) < row_order(best))
                 })
             {
                 predecessor = Some((
@@ -2880,7 +3008,13 @@ fn paint_text_selection(state: &Entity<WindowSelectionState>, window: &mut Windo
             }
             let touch = GlobalState::is_touch_press(cx);
             state.update(cx, |state, cx| {
-                state.select_at(event.position, event.click_count, window, cx);
+                state.select_at(
+                    event.position,
+                    event.click_count,
+                    !touch && event.click_count == 2,
+                    window,
+                    cx,
+                );
                 // A double tap is touch's other way to select a word, and it
                 // gets the handles and the menu like a long press does.
                 if touch {
@@ -2925,7 +3059,7 @@ fn paint_text_selection(state: &Entity<WindowSelectionState>, window: &mut Windo
             let handlers = state.update(cx, |state, cx| state.prepare_for_mouse_down(false, cx));
             dispatch_clear_handlers(handlers, cx);
             let selected = state.update(cx, |state, cx| {
-                state.select_at(event.start_position, 2, window, cx);
+                state.select_at(event.start_position, 2, false, window, cx);
                 state.anchor.is_some()
             });
             if !selected {
@@ -3552,8 +3686,8 @@ mod tests {
         let run = text_run(0, text, layout.clone());
         let click = layout.position_for_index(6).unwrap();
 
-        let (anchor, cursor) =
-            points_for_multi_click(std::slice::from_ref(&run), click, 2).unwrap();
+        let (anchor, cursor, ..) =
+            points_for_multi_click(std::slice::from_ref(&run), click, MultiClick::Word).unwrap();
         let states = project_ranges(Some(plain_snapshot(anchor, cursor)), &[run], None);
 
         assert_eq!(states.ranges(), &[Some(4..9)]);
@@ -3569,8 +3703,8 @@ mod tests {
         let run = text_run(0, text, layout.clone());
         let click = layout.position_for_index(7).unwrap();
 
-        let (anchor, cursor) =
-            points_for_multi_click(std::slice::from_ref(&run), click, 2).unwrap();
+        let (anchor, cursor, ..) =
+            points_for_multi_click(std::slice::from_ref(&run), click, MultiClick::Word).unwrap();
         let projection = project_ranges(Some(plain_snapshot(anchor, cursor)), &[run], None);
 
         assert_eq!(projection.ranges(), &[Some(6..10)]);
@@ -3582,8 +3716,8 @@ mod tests {
         let run = text_run(0, text, layout.clone());
         let click = layout.position_for_index(4).unwrap();
 
-        let (anchor, cursor) =
-            points_for_multi_click(std::slice::from_ref(&run), click, 4).unwrap();
+        let (anchor, cursor, ..) =
+            points_for_multi_click(std::slice::from_ref(&run), click, MultiClick::Line).unwrap();
         let states = project_ranges(Some(plain_snapshot(anchor, cursor)), &[run], None);
 
         assert_eq!(states.ranges(), &[Some(0..11)]);
@@ -4746,6 +4880,50 @@ mod tests {
             );
         });
         let _ = view;
+    }
+
+    #[gpui::test]
+    fn double_click_drag_selects_whole_words_in_both_directions(cx: &mut TestAppContext) {
+        let (text, layout) = laid_out_runs(&["one two three"], cx).pop().unwrap();
+        let (view, cx) = cx.add_window_view(|_, cx| DoubleSelectionElementView {
+            selection: TextSelectionHandle::new("", cx),
+        });
+        let run = text_run(0, text, layout.clone());
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let selection = view.read(cx).selection.clone();
+            selection.update_runs(std::slice::from_ref(&run), cx);
+        });
+
+        let at = |index| layout.position_for_index(index).unwrap();
+        cx.simulate_event(MouseDownEvent {
+            position: at(5),
+            button: MouseButton::Left,
+            click_count: 2,
+            ..Default::default()
+        });
+        for (index, expected) in [(10, "two three"), (1, "one two"), (6, "two")] {
+            cx.simulate_mouse_move(
+                at(index),
+                Some(MouseButton::Left),
+                gpui::Modifiers::default(),
+            );
+            cx.update(|window, cx| {
+                let selection = view.read(cx).selection.clone();
+                selection.update_runs(std::slice::from_ref(&run), cx);
+                assert_eq!(TextSelection::selected_text(window, cx), expected);
+            });
+        }
+        cx.simulate_event(MouseUpEvent {
+            position: at(6),
+            button: MouseButton::Left,
+            click_count: 2,
+            ..Default::default()
+        });
+        cx.update(|window, cx| {
+            let state = WindowSelectionState::ensure(window, cx);
+            assert!(!state.read(cx).is_selecting());
+        });
     }
 
     #[gpui::test]

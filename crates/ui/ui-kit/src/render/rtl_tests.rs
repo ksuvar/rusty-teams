@@ -11,7 +11,9 @@ use gpui_kit::{
     RenderGlyphParams, ShapedGlyph, ShapedRun, Size, Styled as _, StyledText, TextLayout,
     TextRenderingMode, Window, div, hsla, point, px, size,
 };
-use gpui_kit::{ElementId, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
+use gpui_kit::{
+    ElementId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput,
+};
 use unicode_bidi::BidiInfo;
 use unicode_segmentation::UnicodeSegmentation as _;
 
@@ -202,7 +204,7 @@ impl Render for Columns {
                             *text,
                             vec![],
                         )
-                        .right_to_left(true),
+                        .right_to_left(is_rtl_paragraph(text)),
                     )
                 }))
         }))
@@ -244,8 +246,12 @@ impl SelectableWindow {
     }
 
     fn selected_by_clicks(&mut self, x: f32, y: f32, click_count: usize) -> String {
+        self.click_and_drag((x, y), (x, y), click_count)
+    }
+
+    fn click_and_drag(&mut self, from: (f32, f32), to: (f32, f32), click_count: usize) -> String {
         self.selected_after(|window, cx| {
-            let position = point(px(x), px(y));
+            let position = point(px(from.0), px(from.1));
             window.dispatch_event(
                 PlatformInput::MouseDown(MouseDownEvent {
                     button: MouseButton::Left,
@@ -255,6 +261,17 @@ impl SelectableWindow {
                 }),
                 cx,
             );
+            let position = point(px(to.0), px(to.1));
+            if from != to {
+                window.dispatch_event(
+                    PlatformInput::MouseMove(MouseMoveEvent {
+                        position,
+                        pressed_button: Some(MouseButton::Left),
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+            }
             window.dispatch_event(
                 PlatformInput::MouseUp(MouseUpEvent {
                     button: MouseButton::Left,
@@ -515,6 +532,50 @@ fn clicking_selects_an_arabic_word_and_then_its_line() {
     let mut window = SelectableWindow::new(vec![vec!["سلام عليكم، جميعا"]]);
     assert_eq!(window.selected_by_clicks(115., 5., 2), "عليكم");
     assert_eq!(window.selected_by_clicks(115., 5., 3), "سلام عليكم، جميعا");
+}
+
+#[test]
+fn double_click_drag_keeps_whole_words_at_a_wrap() {
+    let mut window = SelectableWindow::new(vec![vec!["alpha bravo chocolate delta"]]);
+    let bravo = (75., 10.);
+    let chocolate = (25., 30.);
+    let beside_bravo = (190., 10.);
+    assert_eq!(
+        window.click_and_drag(bravo, chocolate, 2),
+        "bravo chocolate"
+    );
+    assert_eq!(
+        window.click_and_drag(bravo, beside_bravo, 2).trim_end(),
+        "bravo"
+    );
+    assert_eq!(
+        window.click_and_drag(chocolate, beside_bravo, 2),
+        "chocolate"
+    );
+}
+
+#[test]
+fn double_click_drag_between_arabic_cells_keeps_both_words() {
+    let mut window = SelectableWindow::new(vec![vec!["اول ثاني", "ثالث رابع"]]);
+    let second = (135., 10.);
+    let third = (375., 10.);
+    assert_eq!(window.click_and_drag(second, third, 2), "ثاني\nثالث");
+    assert_eq!(window.click_and_drag(third, second, 2), "ثاني\nثالث");
+}
+
+#[test]
+fn double_click_drag_uses_the_nearest_cell_at_a_table_edge() {
+    let mut window = SelectableWindow::new(vec![vec!["alpha bravo", "charlie delta"]]);
+    let charlie = (230., 10.);
+    let delta = (285., 10.);
+    assert_eq!(
+        window.click_and_drag(charlie, (420., 10.), 2),
+        "charlie delta"
+    );
+    assert_eq!(
+        window.click_and_drag(delta, (210., 10.), 2),
+        "charlie delta"
+    );
 }
 
 fn selected_cells(cells: Vec<Vec<&'static str>>, from: (f32, f32), to: (f32, f32)) -> Vec<String> {
